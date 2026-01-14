@@ -1,0 +1,47 @@
+- name: 初始化节点
+  hosts: all
+  tasks:
+    - name: 01配置hosts解析
+      copy:
+        src: /etc/hosts
+        dest: /etc/hosts
+        mode: "0644"
+        force: yes
+    - name: 02配置阿里云yum源--删除现有配置
+      file:
+        path: /etc/yum.repos.d/{{ item.path }}
+        state: absent
+      loop: 
+        - {path: CentOS-CR.repo}
+        - {path: CentOS-Debuginfo.repo}
+        - {path: CentOS-Media.repo}
+    - name: 02配置阿里云yum源--配置阿里云镜像和EPEL源
+      copy: 
+        src: /etc/yum.repos.d/{{ item.src }}
+        dest: /etc/yum.repos.d/{{ item.dest }}
+        mode: "0644"
+        force: yes
+      loop:
+        - {src: aliyun.repo, dest: aliyun.repo}
+        - {src: epel.repo, dest: epel.repo}
+    - name: 03安装EPEL源
+      yum:
+        name: epel-release
+        state: present
+        update_cache: yes
+    - name: 04安装常用工具
+      yum:
+        name: 
+          - vim
+          - wget
+          - curl
+          - net-tools
+          - sysstat
+          - tree
+          - htop
+          - lsof
+          - telnet
+          - unzip
+          - tar
+        state: present
+

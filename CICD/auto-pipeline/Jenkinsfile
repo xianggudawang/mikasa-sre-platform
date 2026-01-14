@@ -1,0 +1,143 @@
+pipeline {
+    agent any
+    
+    environment {
+        APP_NAME = "mikasa-app"
+        DEPLOY_HOST = "10.20.17.91"
+        DEPLOY_CREDENTIAL_ID = "node-app-ssh"
+    }
+    tools{
+	maven 'maven-3.8.6'
+    } 
+    stages {
+        stage('Checkout') {
+            steps {
+                git branch: 'master', 
+                    url: 'ssh://git@10.20.17.90:2222/gitlab-instance-a2fdefa5/mikasa-app.git',
+                    credentialsId: 'gitlab-ssh-key'
+            }
+        }
+        
+        stage('Build') {
+            steps {
+                sh '''
+                    echo "开始构建应用..."
+                    # 这里使用Maven模拟构建
+                    mvn clean compile -DskipTests
+                    mvn package -DskipTests
+                '''
+            }
+        }
+        
+        stage('Test') {
+            steps {
+                sh '''
+                    echo "运行单元测试..."
+                    mvn test
+                '''
+            }
+            post {
+                always {
+                    junit 'target/surefire-reports/*.xml'
+                }
+            }
+        }
+        
+        
+        stage('Docker Build') {
+            steps {
+                sh '''
+                    echo "构建Docker镜像..."
+                    docker build -t ${APP_NAME}:${BUILD_NUMBER} .
+                    docker tag ${APP_NAME}:${BUILD_NUMBER} ${APP_NAME}:latest
+                '''
+            }
+        }
+        
+        
+        stage('Deploy to Test') {
+            steps {
+                sshagent(credentials: [DEPLOY_CREDENTIAL_ID]){
+                sh '''
+                    echo "部署到测试环境(使用密钥登录)..."
+                    # 传输镜像到应用节点
+                    docker save ${APP_NAME}:${BUILD_NUMBER} | \
+                      ssh root@${DEPLOY_HOST} "docker load"
+                    
+                    # 在应用节点部署
+                    ssh root@${DEPLOY_HOST} "
+                      docker stop ${APP_NAME} || true
+                      docker rm ${APP_NAME} || true
+                      docker run -d \
+                        --name ${APP_NAME} \
+                        -p 8080:8080 \
+                        -v /opt/logs/app:/opt/spring-boot/logs/app \
+                        --restart always \
+                        ${APP_NAME}:${BUILD_NUMBER}
+                    "
+                '''
+            }
+        }
+    }
+
+        stage('Health Check') {
+            steps {
+                sh '''
+                    echo "健康检查..."
+                    sleep 10
+                    curl -f http://${DEPLOY_HOST}:8080/health || exit 1
+                '''
+            }
+        }
+        
+        stage('Rollback Script') {
+            steps {
+                sh '''
+                    echo "生成回滚脚本位置: /tmp/rollback.sh"
+                    cat > /tmp/rollback.sh << 'EOL'
+                    #!/bin/bash
+                    ssh root@${DEPLOY_HOST} "
+                      docker stop ${APP_NAME}
+                      docker rm ${APP_NAME}
+                      docker run -d \
+                        --name ${APP_NAME} \
+                        -p 8080:8080 \
+                        --restart always \
+                        ${APP_NAME}:${PREVIOUS_BUILD_NUMBER:-stable}
+                    "
+                    EOL
+                    chmod +x /tmp/rollback.sh
+                '''
+            }
+        }
+    }
+    
+       post {
+    always {
+        script {
+            // 确保 JSON 格式正确，并且使用三引号字符串（GString）以便插值
+            def msg = """
+                {
+                    "msgtype": "text",
+                    "text": {
+                        "content": "Jenkins构建结果: ${currentBuild.currentResult} \\nJob: ${env.JOB_NAME} #${env.BUILD_NUMBER}"
+                    }
+                }
+            """.stripIndent() // 清理缩进，防止 JSON 解析失败
+            
+            echo "发送钉钉通知..."
+            
+            // 使用 httpRequest 发送消息
+            httpRequest(
+                httpMode: 'POST',
+                url: 'https://oapi.dingtalk.com/robot/send?access_token=8567dab793275e6e6f9c132a17eb2e2f85fb627bc591bf61083292db01e1a716',
+                contentType: 'APPLICATION_JSON',
+                requestBody: msg,
+                responseHandle: 'NONE' // 不需要处理响应体
+            )
+            
+            cleanWs() 
+        }
+    }
+  } 
+}

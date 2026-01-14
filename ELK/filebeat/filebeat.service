@@ -1,0 +1,12 @@
+[Unit]
+Description=Fliebeat Service
+After=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/opt/filebeat/filebeat -c /opt/filebeat/filebeat.yml
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,65 @@
+filebeat.inputs:
+# nginx访问日志
+- type: log
+  enabled: true
+  paths:
+    - /opt/logs/nginx/access.log
+    - /opt/logs/nginx/access.log-*.log
+  fields:
+    service_name: nginx
+    log_type: nginx_access
+  fields_under_root: true
+# 排除健康检查等噪音日志
+# exclude_lines: ['/health', '/actuator/health']
+
+# nginx错误日志
+- type: log
+  enabled: true
+  paths: 
+    - /opt/logs/nginx/error.log
+    - /opt/logs/nginx/error.log-*.log
+  fields:
+    service_name: nginx
+    log_type: nginx_error
+  fields_under_root: true
+
+# 应用访问日志
+- type: log
+  enabled: true
+  paths:
+    - /opt/logs/app/access_log*.log
+  fields:
+    service_name: mikasa-app
+    log_type: mikasa-app_access
+  fields_under_root: true
+
+# 应用运行日志
+- type: log
+  enabled: true
+  paths:
+    - /opt/logs/app/app.log
+  fields:
+    service_name: mikasa-app
+    log_type: mikasa-app_run
+  fields_under_root: true
+# 以日期开头为一行日志,如果不是则合并为一行
+  multiline.pattern: '^\d{4}-\d{2}-\d{2}' 
+  multiline.negate: true
+  multiline.match: after
+
+# 处理器配置
+processors:
+ # 给日志添加机器信息  
+  - add_host_metadata: ~
+
+# 输出配置
+output.logstash:
+  hosts: ["node-monitor:5044"]
+
+# filebeat自身日志
+logging.level: info
+loggind.to_files: true
+logging.files: 
+  path: /opt/logs/filebeat
+  name: filebeat
+  keepfiles: 7

@@ -1,0 +1,12 @@
+[ops_server]
+10.20.17.90
+
+[app_server]
+10.20.17.91
+
+[monitor_server]
+10.20.17.92
+
+[all:vars]
+ansible_user=root
+ansible_ssh_private_key_file=/root/.ssh/id_rsa

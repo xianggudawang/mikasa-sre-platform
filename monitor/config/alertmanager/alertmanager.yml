@@ -1,0 +1,44 @@
+global:
+  smtp_smarthost: 'smtp.qq.com:587' 
+  smtp_from: '2675113934@qq.com'   
+  smtp_auth_username: '2675113934@qq.com'
+  smtp_auth_password: 'hnhjwrkfrkxmecgc'
+  smtp_require_tls: true
+
+route:
+  group_by: ['alertname', 'instance', 'severity']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 1h
+  receiver: 'critical-alerts'
+  
+  routes:
+    - match:
+        severity: critical
+      group_interval: 2m      
+      repeat_interval: 30m   
+      receiver: 'critical-alerts'
+
+    - match: 
+        severity: warning
+      group_interval: 5m
+      repeat_interval: 1h
+      receiver: 'dingtalk-only'
+ 
+receivers:
+  - name: critical-alerts
+    email_configs:
+      - to: 2675113934@qq.com
+        send_resolved: true
+  
+  - name: dingtalk-only
+    webhook_configs:
+      - url: "https://oapi.dingtalk.com/robot/send?access_token=cb760d5eb43b7d7bab4583a57b37b6d0defd2eec77f05f8d907ee6649b938392"
+        send_resolved: true
+   
+inhibit_rules:
+  - source_match:
+      severity: 'critical'
+    target_match:
+      severity: 'warning'               # 目标告警条件：警告级别
+    equal: ['alertname', 'instance']

@@ -1,0 +1,272 @@
+- name: 配置监控节点(node-monitor) # Playbook 的名称，描述了其目标
+  hosts: monitor_server             # 指定目标主机组或主机名
+  vars:
+    Package_Dir: /root/package      # 存放安装包的目录变量
+    ansible_python_interpreter: /usr/bin/python3 # 指定远程主机的 Python 解释器路径
+  tasks:
+    # ------------------ Docker 安装和检查 (1.0 - 1.2) ------------------
+    # 这部分任务负责检查并安装/启动 Docker，这是后续所有容器部署的基础。
+    - name: 0.0--验证docker是否安装
+      command: docker --version
+      register: docker_check          # 注册变量，用于检查命令执行结果
+      ignore_errors: yes              # 忽略此命令的错误，以便后续判断是否需要安装
+      tags: install_docker            # 标签，用于选择性执行此部分任务
+    # ... (Docker 安装和启动任务略)
+
+    # ------------------ 数据目录创建与权限设置 (2.0 - 2.4) ------------------
+    # 注：此部分任务旨在解决之前反复出现的 Docker 挂载卷权限问题。
+    # 这一步是确保宿主机上的目录权限与容器内部运行用户的权限一致，从而避免容器启动时因权限不足而失败。
+
+    - name: 2.0--创建监控数据目录
+      file:
+        path: "{{ item }}"
+        state: directory
+      with_items:
+        - /opt/monitor/kibana/data # 挂载 Kibana 数据的宿主机目录
+
+    - name: 2.1--创建es目录(uid=1000)
+      file:
+        path: /opt/monitor/elasticsearch/data
+        state: directory
+        owner: "1000"                 # 设置所有者 UID 为 1000 (Elasticsearch 容器的默认用户ID)
+        group: "1000"                 # 设置所有者 GID 为 1000
+        mode: "0755"
+      become: yes                     # 需要 root 权限来改变所有权
+
+    - name: 2.2--创建grafana目录(uid=472)
+      file:
+        path: /opt/monitor/grafana/data
+        state: directory
+        owner: "472"                  # 设置所有者 UID 为 472 (Grafana 容器的默认用户ID)
+        group: "472"                  # 设置所有者 GID 为 472
+        mode: "0755"
+      become: yes
+
+    - name: 2.3--创建prometheus目录(uid=65534)
+      file:
+        path: /opt/monitor/prometheus/data
+        state: directory
+        owner: "65534"                # 设置所有者 UID 为 65534 (Prometheus 容器的默认用户 'nobody' 的 ID)
+        group: "65534"                # 设置所有者 GID 为 65534
+        mode: "0755"
+      become: yes
+
+    - name: 2.4--创建prometheus配置文件
+      file:
+        path: "{{ item }}"
+        state: touch                  # 创建空文件
+        owner: "65534"                # 配置文件所有者也设为 Prometheus 容器的用户
+        group: "65534"
+        mode: "0755"
+      with_items:
+        - /opt/monitor/prometheus/prometheus.yml # Prometheus 主配置文件
+        - /opt/monitor/prometheus/alert_rules.yml # Prometheus 告警规则文件
+    - name: 2.3--创建logstash配置文件(uid=1000)
+      file:
+        path: /opt/monitor/logstash/config/logstash.conf
+        state: touch
+        owner: "1000"                
+        group: "1000"                
+        mode: "0755"
+      become: yes
+
+    # ------------------ Prometheus 部署与配置 (3.0 - 3.2) ------------------
+    - name: 3.0--部署prometheus
+      docker_container:
+        name: prometheus
+        image: docker.1ms.run/prom/prometheus:v3.5.0
+        state: started
+        restart_policy: always
+        volumes:
+          - /opt/monitor/prometheus/data:/prometheus        # 挂载数据目录
+          - /opt/monitor/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml # 挂载配置文件
+          - /opt/monitor/prometheus/alert_rules.yml:/etc/prometheus/alert_rules.yml
+        ports:
+          - "9090:9090"
+        user: "65534:65534"           # 明确指定容器运行用户 UID:GID，确保与目录权限一致 (解决权限拒绝问题)
+
+    - name: 3.1--配置prometheus监控规则
+      copy:
+        content: |
+          global:
+            scrape_interval: 15s      # 抓取间隔
+            evaluation_interval: 15s  # 告警规则评估间隔
+
+          alerting:
+            alertmanagers:
+              - static_configs:
+                  - targets:
+                      - "localhost:9093" # Alertmanager 目标地址 (如果部署了 Alertmanager 则需要配置)
+
+          rule_files:
+            - "alert_rules.yml"         # **新增注释/关键配置：** 引入告警规则文件，对应 2.4/3.2 任务
+
+          scrape_configs:             # 抓取目标配置
+            - job_name: "prometheus"
+              static_configs:
+                - targets: ["localhost:9090"] # 抓取 Prometheus 自身指标
+
+            - job_name: "nginx-exporter"
+              static_configs:
+                - targets: ["node-app:9113"] # **新增注释/关键配置：** 抓取 Nginx Exporter 指标 (假定 node-app 是另一台服务器)
+
+            - job_name: "node-exporter"
+              static_configs:
+                - targets: ["node-app:9110"] # **新增注释/关键配置：** 抓取 Node Exporter 指标 (用于监控 node-app 主机的系统资源)
+
+            - job_name: "spring-boot"
+              static_configs:
+                - targets: ["node-app:8080"] # **新增注释/关键配置：** 抓取 Spring Boot 应用指标 (可能通过 Actuator 暴露)
+                  labels:
+                    app: "spring-boot-app"
+        dest: /opt/monitor/prometheus/prometheus.yml # 写入目标配置文件
+
+    - name: 3.2--配置告警规则
+      copy:
+        content: |
+          {% raw %}                    # **新增注释/关键配置：** 使用 raw 块防止 Ansible 误解析 Prometheus 的 {{ $labels.xxx }} 变量
+          groups:
+            - name: example
+              rules:
+                - alert: HighCpuUsage
+                  expr: 100 - (avg by(instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 80 # CPU 使用率计算表达式
+                  for: 2m               # 持续 2 分钟触发
+                  labels:
+                    severity: warning
+                  annotations:
+                    summary: "高CPU使用率 (instance {{ $labels.instance }})" # 告警摘要
+                    description: "CPU使用率超过80%"
+
+                - alert: HighMemoryUsage
+                  expr: (node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes * 100 > 85 # 内存使用率计算表达式
+                  for: 2m
+                  labels:
+                    severity: warning
+                  annotations:
+                    summary: "高内存使用率 (instance {{ $labels.instance }})"
+
+                - alert: ServiceDown
+                  expr: up == 0           # 任何服务的 up 指标为 0 (服务宕机检测)
+                  for: 1m
+                  labels:
+                    severity: critical
+                  annotations:
+                    summary: "服务 {{ $labels.job }} 宕机"
+                    description: "{{ $labels.instance }} 无法访问"
+          {% endraw %}
+        dest: /opt/monitor/prometheus/alert_rules.yml # 写入告警规则文件
+
+    # ------------------ Grafana 部署 (4.0) ------------------
+    - name: 4.0--安装Grafana
+      docker_container:
+        name: grafana
+        image: docker.1ms.run/grafana/grafana:12.3
+        state: started
+        restart_policy: always
+        ports:
+          - "3000:3000"
+        volumes:
+          - /opt/monitor/grafana/data:/var/lib/grafana # 挂载数据目录
+        env:
+          GF_SECURITY_ADMIN_PASSWORD: "admin123"      # 设置默认管理员密码
+          GF_INSTALL_PLUGINS: "grafana-piechart-panel" # 安装额外的插件
+        user: "472:472"                               # 明确指定容器运行用户 (解决权限拒绝问题)
+      tags: install_grafana
+
+    # ------------------ ELK 栈部署 (5.0 - 6.0) ------------------
+    - name: 5.0--部署Elasticsearch
+      docker_container:
+        name: elasticsearch
+        image: docker.1ms.run/library/elasticsearch:7.17.22
+        state: started
+        restart_policy: always
+        ports:
+          - "9200:9200" # API通信
+          - "9300:9300" # 集群内部节点间通信
+        volumes:
+          - /opt/monitor/elasticsearch/data:/usr/share/elasticsearch/data # 挂载数据目录
+        env:
+          discovery.type=single-node      # 设置为单节点模式 (非集群环境必需)
+          "ES_JAVA_OPTS=-Xms512m -Xmx512m"   #  设置 JVM 内存限制 (ES 启动必需，防止内存溢出或被 OOM Killer 杀死)
+
+    - name: 5.1--部署logstash
+      docker_container:
+        name: logstash
+        image: docker.1ms.run/library/logstash:7.17.22
+        state: started
+        restart_policy: always
+        ports:
+          - "5044:5044" # 用于接收 Beats 数据
+        volumes:
+          - /opt/monitor/logstash/config:/usr/share/logstash/pipeline # 挂载配置目录
+        command: logstash -f /usr/share/logstash/pipeline/logstash.conf # 指定启动时加载的 Logstash 配置文件路径
+
+    - name: 5.2--配置logstash管道
+      copy:
+        content: |
+          input {
+            beats {
+              port => 5044                # 监听 Beats 端口
+              host => "0.0.0.0"
+            }
+          }
+
+          filter {
+            grok {                        # Grok 过滤器：用于结构化日志行
+              # **新增注释/关键配置：** 匹配 Spring Boot 风格的日志格式，提取 timestamp, level, thread, class, message 字段
+              match => { "message" => "%{TIMESTAMP_ISO8601:timestamp} %{LOGLEVEL:level} \[%{DATA:thread}\] %{DATA:class} - %{GREEDYDATA:message}" } 
+              overwrite => ["message"]
+            }
+
+            date {                        # Date 过滤器：解析时间戳字段并将其设置为 @timestamp (ELK 标准时间戳)
+              match => ["timestamp", "ISO8601"]
+              target => "@timestamp"
+            }
+
+            mutate {                      # Mutate 过滤器：移除解析后的原始时间戳字段，保持数据整洁
+              remove_field => ["timestamp"]
+            }
+          }
+
+          output {
+            elasticsearch {
+              hosts => ["elasticsearch:9200"] # **新增注释/关键配置：** 输出到 Elasticsearch (Logstash 容器内部通过容器名访问 ES 容器)
+              index => "app-logs-%{+YYYY.MM.dd}" # **新增注释/关键配置：** 动态索引名称，按日期分索引
+            }
+            stdout {
+              codec => rubydebug          # 输出到标准输出进行调试
+            }
+          }
+        dest: /opt/monitor/logstash/config/logstash.conf # 写入 Logstash 配置文件
+
+    - name: 6.0--部署kibana
+      docker_container:
+        name: kibana
+        image: docker.1ms.run/library/kibana:7.17.22
+        state: started
+        restart_policy: always
+        ports:
+          - "5601:5601"
+        env:
+          ELASTICSEARCH_HOSTS: http://elasticsearch:9200 # 配置 Kibana 连接到 Elasticsearch (使用容器名)
+    - name: 7.0--部署alertmanager
+      docker_container:
+        name: alertmanager
+        image: docker.1ms.run/prom/alertmanager:v0.29.0
+        state: started
+        restart_policy: always
+        user: "root:root" 
+        networks:
+          - name: monitor-net
+        networks_cli_compatible: yes
+        purge_networks: yes
+        ports:
+          - "9093:9093"
+        volumes:
+          - /opt/monitor/alertmanager/config.yml:/etc/alertmanager/config.yml
+          - /opt/monitor/alertmanager/data:/alertmanager
+        # 容器启动命令：指定配置文件位置 
+        command: 
+          - '--config.file=/etc/alertmanager/config.yml'
+          - '--storage.path=/alertmanager'
+      tags: install_alertmanager

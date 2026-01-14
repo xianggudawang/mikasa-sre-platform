@@ -1,0 +1,214 @@
+- name: 配置应用节点(node-app) 
+  hosts: app_server 
+  vars:
+    Package_Dir: "/root/package" # 定义软件包存放的目录变量
+    #ansible_python_interpreter: /usr/bin/python3 # 可选：指定远程主机的Python解释器路径
+  tasks:
+    - name: 1.1--检查 Docker 是否已经安装
+      command: docker --version
+      register: docker_version_check # 注册命令执行结果到变量
+      ignore_errors: yes # 忽略此任务的错误，即使Docker未安装也会继续执行
+
+    - name: 1.2--如果 Docker 没有安装，则执行离线安装 - 拷贝安装包
+      copy:
+        src: "{{ Package_Dir }}/docker-installer-25.0.2-3d5d18d68befe72da5c4d2d959ab7d49(1).bin"
+        dest: /tmp/docker-install-25.0.2.bin
+        mode: '0755' # 设置文件权限为可执行
+      when: docker_version_check.failed # 仅在Docker检查失败时执行
+
+    - name: 1.3--执行 Docker 安装包
+      command:
+        cmd: /tmp/docker-install-25.0.2.bin
+      when: docker_version_check.failed # 仅在Docker检查失败时执行
+      
+    - name: 1.2--配置docker镜像加速 # 覆盖 /etc/docker/daemon.json 配置 Docker 镜像加速器等
+      copy:
+        content: |
+          {"registry-mirrors": [
+              "https://docker.mirrors.ustc.edu.cn",
+              "https://hub-mirror.c.163.com",
+              "https://registry.docker-cn.com"
+            ],
+            "exec-opts": ["native.cgroupdriver=systemd"],
+            "log-driver": "json-file",
+            "log-opts": {
+              "max-size": "100m"
+            },
+            "storage-driver": "overlay2"
+          }
+        dest: /etc/docker/daemon.json
+
+    - name: 1.3--启动并启用docker # 确保 Docker 服务启动并设置为开机自启
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: 2.1--创建应用目录结构 # 创建 /opt/apps 等应用所需目录
+      file:
+        name: "{{ item }}"
+        state: directory
+        mode: "0755"
+      with_items:
+        - /opt/apps # 应用部署目录
+        - /opt/logs/app # 应用日志目录
+        - /opt/script # 脚本目录
+        - /opt/monitor # 监控组件（如 Node Exporter）安装目录
+
+    - name: 2.2--创建非root用户，用于管理Node exporter # 创建 'prometheus' 用户用于运行监控程序，提高安全性
+      user:
+        name: "prometheus"
+        state: present
+        shell: /sbin/nologin # 设置为不可登录
+
+    - name: 3.1--安装nginx # 使用 yum 安装 Nginx
+      yum: 
+        name: nginx
+        state: present
+      tags: install_nginx # 允许通过 tag 独立运行此部分任务
+
+    - name: 3.2--配置nginx # 覆盖 /etc/nginx/nginx.conf，配置 Nginx 作为反向代理和启用 Prometheus 监控端点
+      copy:
+        content: |
+              user nginx;
+              worker_processes auto;
+              error_log /opt/logs/nginx/error.log;
+              pid /run/nginx.pid;
+              
+              events {
+                worker_connections 1024;
+              }
+              
+              http {
+                log_format main '$remote_addr - $remote_user [$time_local] "$request" '
+                                '$status $body_bytes_sent "$http_referer" '
+                                '"$http_user_agent" "$http_x_forwarded_for"';
+              
+                access_log /opt/logs/nginx/access.log main;
+              
+                sendfile on;
+                tcp_nopush on;
+                tcp_nodelay on;
+                keepalive_timeout 65;
+                types_hash_max_size 2048;
+              
+                include /etc/nginx/mime.types;
+                default_type application/octet-stream;
+              
+                # Prometheus监控
+                server {
+                  listen 127.0.0.1:8888;
+                  location /stub_status {
+                    stub_status on; # 启用 Nginx 状态模块
+                    access_log off;
+                    allow 127.0.0.1; # 允许本地访问
+                    deny all;
+                  }
+                }
+              
+                # 应用代理
+                server {
+                  listen 80;
+                  server_name localhost;
+              
+                  location / {
+                    proxy_pass http://127.0.0.1:8080; # 将流量转发到本地 8080 端口的应用
+                    proxy_set_header Host $host;
+                    proxy_set_header X-Real-IP $remote_addr;
+                    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  }
+              
+                  location /status {
+                    stub_status on;
+                    access_log off;
+                  }
+                }
+              }
+        dest: /etc/nginx/nginx.conf
+      notify: 修改nginx配置则重启nginx # 触发名为 '修改nginx配置则重启nginx' 的 handler
+      tags: install_nginx
+
+    - name: 3.3--启动nginx # 启动并启用 Nginx 服务
+      systemd:
+        name: nginx
+        state: started
+        enabled: yes
+      tags: install_nginx
+
+    - name: 4.1--安装exporter - 拷贝 Node Exporter 压缩包
+      copy:
+        src: "{{ Package_Dir }}/node_exporter-1.3.1.linux-amd64.tar.gz"
+        dest: /tmp/node_exporter-1.3.1.linux-amd64.tar.gz
+
+    - name: 4.2--解压node exporter # 解压 Node Exporter 到 /opt/monitor 目录
+      unarchive: 
+        src: /tmp/node_exporter-1.3.1.linux-amd64.tar.gz
+        dest: /opt/monitor
+        remote_src: yes # 表示源文件在远程主机上
+
+    - name: 4.3--创建Node exporter服务文件 # 创建 systemd 服务文件
+      copy: 
+        content: |
+              [Unit]
+              Description=Node Exporter
+              After=network.target
+              
+              [Service]
+              Type=simple
+              User=prometheus # 以非 root 用户运行
+              ExecStart=/opt/monitor/node_exporter-1.3.1.linux-amd64/node_exporter
+              Restart=on-failure
+              
+              [Install]
+              WantedBy=multi-user.target
+        dest: /etc/systemd/system/node_exporter.service
+
+    - name: 4.4--启动Node exporter # 重新加载 systemd 配置并启动服务
+      systemd:
+        name: node_exporter
+        state: started
+        enabled: yes
+        daemon_reload: yes
+
+    - name: 5.0--检查Nginx exporter容器是否存在 # 检查名为 'nginx-exporter' 的容器是否已运行
+      shell: docker inspect nginx-exporter
+      register: container_check
+      ignore_errors: yes
+      changed_when: false # 确保此检查任务不会报告“已更改”
+      tags: install_nginx-exporter
+
+    - name: 5.1--docker部署Nginx exporter # 部署 Nginx Prometheus Exporter 容器
+      docker_container:
+        name: nginx-exporter
+        image: nginx/nginx-prometheus-exporter:0.10.0
+        state: started
+        restart_policy: always
+        ports:
+          - "9113:9113" # 映射端口
+        command: "-nginx.scrape-uri http://localhost:8888/stub_status" # 指定 Exporter 采集 Nginx 状态的 URL
+      when: container_check.rc != 0 # 仅在容器不存在时创建
+      tags: install_nginx-exporter
+
+    - name: 5.2--创建测试用Spring Boot应用 - Dockerfile
+      copy:
+        content: |
+          FROM openjdk:8-jre-alpine
+          COPY app.jar /app.jar
+          ENTRYPOINT ["java", "-jar","/app.jar"]
+          EXPOSE 8080
+        dest: /opt/apps/Dockfile
+      tags: install_nginx-exporter
+
+    - name: 5.5--Spring Boot应用说明 - README
+      copy:
+        content: |
+          // 这是一个Spring Boot应用的简版，实际使用时需要完整的Java代码
+          // 此处仅展示Dockerfile和部署脚本
+        dest: /opt/apps/README.md
+      tags: install_nginx-exporter
+
+  handlers:
+    - name: 修改nginx配置则重启nginx # 定义 handler：用于在 Nginx 配置更改时重启 Nginx 服务
+      systemd:
+        name: nginx
+        state: restarted

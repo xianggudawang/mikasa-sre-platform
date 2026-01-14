@@ -1,0 +1,64 @@
+version: '3.8'
+
+services:
+  jenkins:
+    container_name: jenkins
+    image: docker.1ms.run/jenkins/jenkins:2.462.3-lts-jdk11
+    restart: always
+    user: root
+    ports:
+      - "8080:8080"
+      - "50000:50000"
+    volumes:
+      - ./jenkins_home:/var/jenkins_home
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /etc/ansible:/etc/ansible
+      - /usr/local/bin/docker:/usr/local/bin/docker
+      - /etc/hosts:/etc/hosts
+      - /root/.ssh/authorized_keys:/root/.ssh/authorized_keys # Jenkins免密登录部署机
+    environment:
+      JAVA_OPTS: "-Djenkins.install.runSetupWizard=false" #禁用 Jenkins 初次安装时的设置向导
+      JENKINS_OPTS: "--prefix=/jenkins" #设置 Jenkins Web 界面的 URL 前缀为 /jenkins
+      JENKINS_SLAVE_AGENT_PORT: 50000
+    networks:
+      - cicd-net
+  
+  gitlab:
+    container_name: gitlab
+    image: docker.1ms.run/gitlab/gitlab-ce:15.11.13-ce.0
+    restart: always
+    volumes:
+      - ./gitlab/config:/etc/gitlab
+      - ./gitlab/logs:/var/log/gitlab
+      - ./gitlab/data:/var/opt/gitlab
+    ports:
+      - "80:80" #Web界面
+      - "2222:22" #ssh
+    hostname: '10.20.17.90' #容器主机名,用于访问GitLab
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'http://10.20.17.90'
+        gitlab_rails['gitlab_shell_ssh_port'] = 2222
+        gitlab_rails['smtp_enable'] = false
+        gitlab_rails['time_zone'] = 'Asia/Shanghai'
+    networks:
+      - cicd-net
+
+  sonarqube:
+    image: docker.1ms.run/library/sonarqube:lts-community
+    container_name: sonarqube
+    restart: always
+    ports:
+      - "9000:9000"
+    environment:
+      SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+    volumes:
+      - ./sonarqube/data:/opt/sonarqube/data
+      - ./sonarqube/extensions:/opt/sonarqube/extensions
+    user: "1000:1000"
+    networks:
+      - cicd-net
+
+networks:
+  cicd-net:
+    driver: bridge
